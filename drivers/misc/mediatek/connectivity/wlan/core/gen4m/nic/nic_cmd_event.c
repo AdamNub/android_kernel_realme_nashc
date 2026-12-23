@@ -2658,8 +2658,11 @@ uint32_t nicCfgChipCapPhyCap(IN struct ADAPTER *prAdapter,
 		 DBGLOG(INIT, TRACE, "ucWifiPath %x\n",
 			prPhyCap->ucWifiPath);
 	}
-	/* Overwirte driver default setting here */
-	prAdapter->rWifiFemCfg.u2WifiPath = prPhyCap->ucWifiPath;
+	/* Preserve default Wi-Fi path if firmware reports invalid value */
+	if (prPhyCap->ucWifiPath == 0xF ||
+	    prPhyCap->ucWifiPath == 0x3) {
+		prAdapter->rWifiFemCfg.u2WifiPath = prPhyCap->ucWifiPath;
+	}
 
 
 #if (CFG_SUPPORT_802_11AX == 1)

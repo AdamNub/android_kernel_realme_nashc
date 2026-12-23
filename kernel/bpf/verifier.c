@@ -176,7 +176,7 @@ struct bpf_verifier_stack_elem {
 };
 
 #define BPF_COMPLEXITY_LIMIT_INSNS	131072
-#define BPF_COMPLEXITY_LIMIT_STACK	1024
+#define BPF_COMPLEXITY_LIMIT_JMP_SEQ   8192
 #define BPF_COMPLEXITY_LIMIT_STATES	64
 
 #define BPF_MAP_PTR_UNPRIV	1UL
@@ -655,6 +655,8 @@ static int copy_verifier_state(struct bpf_verifier_state *dst_state,
 	dst_state->speculative = src->speculative;
 	dst_state->curframe = src->curframe;
 	dst_state->parent = src->parent;
+	dst_state->branches = src->branches;
+	dst_state->insn_idx = src->insn_idx;
 	dst_state->active_spin_lock = src->active_spin_lock;
 
 	for (i = 0; i <= src->curframe; i++) {
@@ -670,6 +672,23 @@ static int copy_verifier_state(struct bpf_verifier_state *dst_state,
 			return err;
 	}
 	return 0;
+}
+
+static void update_branch_counts(struct bpf_verifier_env *env,
+                                 struct bpf_verifier_state *st)
+{
+        while (st) {
+                u32 br = --st->branches;
+                /* WARN_ON(br > 1) technically makes sense here,
+                 * but see comment in push_stack(), hence:
+                 */
+                WARN_ONCE((int)br < 0,
+                          "BUG update_branch_counts:branches_to_explore=%d\n",
+                          br);
+                if (br)
+                        break;
+                st = st->parent;
+        }
 }
 
 static int pop_stack(struct bpf_verifier_env *env, int *prev_insn_idx,
@@ -720,9 +739,22 @@ static struct bpf_verifier_state *push_stack(struct bpf_verifier_env *env,
 	if (err)
 		goto err;
 	elem->st.speculative |= speculative;
-	if (env->stack_size > BPF_COMPLEXITY_LIMIT_STACK) {
-		verbose(env, "BPF program is too complex\n");
+	if (env->stack_size > BPF_COMPLEXITY_LIMIT_JMP_SEQ) {
+		verbose(env, "The sequence of %d jumps is too complex.\n",
+			env->stack_size);
 		goto err;
+	}
+	if (elem->st.parent) {
+		++elem->st.parent->branches;
+		/* WARN_ON(branches > 2) technically makes sense here,
+		 * but
+		 * 1. speculative states will bump 'branches' for non-branch
+		 * instructions
+		 * 2. is_state_visited() heuristics may decide not to create
+		 * a new state for a sequence of branches and all such current
+		 * and cloned states will be pointing to a single parent state
+		 * which might have large 'branches' count.
+		 */
 	}
 	return &elem->st;
 err:
@@ -906,6 +938,41 @@ static void __mark_reg_not_init(struct bpf_reg_state *reg)
 	reg->type = NOT_INIT;
 }
 
+
+static void clean_func_state(struct bpf_func_state *st)
+{
+        enum bpf_reg_liveness live;
+        int i, j;
+
+        for (i = 0; i < BPF_REG_FP; i++) {
+                live = st->regs[i].live;
+                st->regs[i].live |= REG_LIVE_DONE;
+                if (!(live & REG_LIVE_READ))
+                        __mark_reg_not_init(&st->regs[i]);
+        }
+
+        for (i = 0; i < st->allocated_stack / BPF_REG_SIZE; i++) {
+                live = st->stack[i].spilled_ptr.live;
+                st->stack[i].spilled_ptr.live |= REG_LIVE_DONE;
+                if (!(live & REG_LIVE_READ)) {
+                        __mark_reg_not_init(&st->stack[i].spilled_ptr);
+                        for (j = 0; j < BPF_REG_SIZE; j++)
+                                st->stack[i].slot_type[j] = STACK_INVALID;
+                }
+        }
+}
+
+static void clean_verifier_state(struct bpf_verifier_state *st)
+{
+        int i;
+
+        if (st->frame[0]->regs[0].live & REG_LIVE_DONE)
+                return;
+
+        for (i = 0; i <= st->curframe; i++)
+                clean_func_state(st->frame[i]);
+}
+
 static void mark_reg_not_init(struct bpf_verifier_env *env,
 			      struct bpf_reg_state *regs, u32 regno)
 {
@@ -1087,6 +1154,10 @@ static int mark_reg_read(struct bpf_verifier_env *env,
 		if (writes && state->live & REG_LIVE_WRITTEN)
 			break;
 		/* ... then we depend on parent's value */
+		if (parent->live & REG_LIVE_DONE) {
+		        verbose(env, "verifier BUG: read from cleaned state\n");
+		        return -EFAULT;
+		}
 		parent->live |= REG_LIVE_READ;
 		state = parent;
 		parent = state->parent;
@@ -1276,7 +1347,7 @@ static int check_stack_read(struct bpf_verifier_env *env,
 {
 	struct bpf_verifier_state *vstate = env->cur_state;
 	struct bpf_func_state *state = vstate->frame[vstate->curframe];
-	int i, slot = -off - 1, spi = slot / BPF_REG_SIZE;
+	int i, err, slot = -off - 1, spi = slot / BPF_REG_SIZE;
 	struct bpf_reg_state *reg;
 	u8 *stype;
 
@@ -1298,7 +1369,9 @@ static int check_stack_read(struct bpf_verifier_env *env,
 				mark_reg_unknown(env, state->regs, value_regno);
 				state->regs[value_regno].live |= REG_LIVE_WRITTEN;
 			}
-			mark_reg_read(env, reg, reg->parent);
+			err = mark_reg_read(env, reg, reg->parent);
+			if (err)
+				return err;
 			return 0;
 		}
 		for (i = 1; i < BPF_REG_SIZE; i++) {
@@ -1317,7 +1390,9 @@ static int check_stack_read(struct bpf_verifier_env *env,
 			 */
 			state->regs[value_regno].live |= REG_LIVE_WRITTEN;
 		}
-		mark_reg_read(env, reg, reg->parent);
+		err = mark_reg_read(env, reg, reg->parent);
+		if (err)
+			return err;
 	} else {
 		int zeros = 0;
 
@@ -1332,7 +1407,9 @@ static int check_stack_read(struct bpf_verifier_env *env,
 				off, i, size);
 			return -EACCES;
 		}
-		mark_reg_read(env, reg, reg->parent);
+		err = mark_reg_read(env, reg, reg->parent);
+		if (err)
+			return err;
 		if (value_regno >= 0) {
 			if (zeros == size) {
 				/* any size read into register is zero extended,
@@ -2362,8 +2439,10 @@ mark:
 		/* reading any byte out of 8-byte 'spill_slot' will cause
 		 * the whole slot to be marked as 'read'
 		 */
-		mark_reg_read(env, &state->stack[spi].spilled_ptr,
+		err = mark_reg_read(env, &state->stack[spi].spilled_ptr,
 			      state->stack[spi].spilled_ptr.parent);
+                if (err)
+                        return err;
 	}
 	return update_stack_depth(env, state, min_off);
 }
@@ -5447,7 +5526,7 @@ static int *insn_state;
  * w - next instruction
  * e - edge
  */
-static int push_insn(int t, int w, int e, struct bpf_verifier_env *env)
+static int push_insn(int t, int w, int e, struct bpf_verifier_env *env, bool loop_ok)
 {
 	if (e == FALLTHROUGH && insn_state[t] >= (DISCOVERED | FALLTHROUGH))
 		return 0;
@@ -5473,6 +5552,8 @@ static int push_insn(int t, int w, int e, struct bpf_verifier_env *env)
 		insn_stack[cur_stack++] = w;
 		return 1;
 	} else if ((insn_state[w] & 0xF0) == DISCOVERED) {
+		if (loop_ok && env->allow_ptr_leaks)
+			return 0;
 		verbose(env, "back-edge from insn %d to %d\n", t, w);
 		return -EINVAL;
 	} else if (insn_state[w] == EXPLORED) {
@@ -5524,7 +5605,7 @@ peek_stack:
 		if (opcode == BPF_EXIT) {
 			goto mark_explored;
 		} else if (opcode == BPF_CALL) {
-			ret = push_insn(t, t + 1, FALLTHROUGH, env);
+			ret = push_insn(t, t + 1, FALLTHROUGH, env, false);
 			if (ret == 1)
 				goto peek_stack;
 			else if (ret < 0)
@@ -5533,7 +5614,7 @@ peek_stack:
 				env->explored_states[t + 1] = STATE_LIST_MARK;
 			if (insns[t].src_reg == BPF_PSEUDO_CALL) {
 				env->explored_states[t] = STATE_LIST_MARK;
-				ret = push_insn(t, t + insns[t].imm + 1, BRANCH, env);
+				ret = push_insn(t, t + insns[t].imm + 1, BRANCH, env, false);
 				if (ret == 1)
 					goto peek_stack;
 				else if (ret < 0)
@@ -5545,8 +5626,7 @@ peek_stack:
 				goto err_free;
 			}
 			/* unconditional jump with single edge */
-			ret = push_insn(t, t + insns[t].off + 1,
-					FALLTHROUGH, env);
+			ret = push_insn(t, t + insns[t].off + 1, FALLTHROUGH, env, true);
 			if (ret == 1)
 				goto peek_stack;
 			else if (ret < 0)
@@ -5559,13 +5639,13 @@ peek_stack:
 		} else {
 			/* conditional jump with two edges */
 			env->explored_states[t] = STATE_LIST_MARK;
-			ret = push_insn(t, t + 1, FALLTHROUGH, env);
+			ret = push_insn(t, t + 1, FALLTHROUGH, env, true);
 			if (ret == 1)
 				goto peek_stack;
 			else if (ret < 0)
 				goto err_free;
 
-			ret = push_insn(t, t + insns[t].off + 1, BRANCH, env);
+			ret = push_insn(t, t + insns[t].off + 1, BRANCH, env, true);
 			if (ret == 1)
 				goto peek_stack;
 			else if (ret < 0)
@@ -5575,7 +5655,7 @@ peek_stack:
 		/* all other non-branch instructions with single
 		 * fall-through edge
 		 */
-		ret = push_insn(t, t + 1, FALLTHROUGH, env);
+		ret = push_insn(t, t + 1, FALLTHROUGH, env, false);
 		if (ret == 1)
 			goto peek_stack;
 		else if (ret < 0)
@@ -6180,99 +6260,200 @@ static int propagate_liveness(struct bpf_verifier_env *env,
 			    i < parent->allocated_stack / BPF_REG_SIZE; i++) {
 			if (parent->stack[i].spilled_ptr.live & REG_LIVE_READ)
 				continue;
-			if (state->stack[i].spilled_ptr.live & REG_LIVE_READ)
-				mark_reg_read(env, &state->stack[i].spilled_ptr,
-					      &parent->stack[i].spilled_ptr);
+			if (state->stack[i].spilled_ptr.live & REG_LIVE_READ) {
+			        err = mark_reg_read(env, &state->stack[i].spilled_ptr,
+			                            &parent->stack[i].spilled_ptr);
+			        if (err)
+			                return err;
+			}
 		}
 	}
 	return err;
 }
 
-static int is_state_visited(struct bpf_verifier_env *env, int insn_idx)
+static void clean_live_states(struct bpf_verifier_env *env,
+                              int insn_idx,
+                              struct bpf_verifier_state *cur)
 {
-	struct bpf_verifier_state_list *new_sl;
-	struct bpf_verifier_state_list *sl;
-	struct bpf_verifier_state *cur = env->cur_state, *new;
-	int i, j, err, states_cnt = 0;
+        struct bpf_verifier_state_list *sl;
+        int i;
 
-	sl = env->explored_states[insn_idx];
-	if (!sl)
-		/* this 'insn_idx' instruction wasn't marked, so we will not
-		 * be doing state search here
-		 */
-		return 0;
+        sl = env->explored_states[insn_idx];
+        while (sl && sl != STATE_LIST_MARK) {
+                if (sl->state.branches)
+                        goto next;
+                if (sl->state.insn_idx != insn_idx)
+                        goto next;
+                if (sl->state.curframe != cur->curframe)
+                        goto next;
 
-	while (sl != STATE_LIST_MARK) {
-		if (states_equal(env, &sl->state, cur)) {
-			/* reached equivalent register/stack state,
-			 * prune the search.
-			 * Registers read by the continuation are read by us.
-			 * If we have any write marks in env->cur_state, they
-			 * will prevent corresponding reads in the continuation
-			 * from reaching our parent (an explored_state).  Our
-			 * own state will get the read marks recorded, but
-			 * they'll be immediately forgotten as we're pruning
-			 * this state and will pop a new one.
-			 */
-			err = propagate_liveness(env, &sl->state, cur);
-			if (err)
-				return err;
-			return 1;
-		}
-		sl = sl->next;
-		states_cnt++;
-	}
+                for (i = 0; i <= cur->curframe; i++) {
+                        if (sl->state.frame[i]->callsite !=
+                            cur->frame[i]->callsite)
+                                goto next;
+                }
 
-	if (!env->allow_ptr_leaks && states_cnt > BPF_COMPLEXITY_LIMIT_STATES)
-		return 0;
-
-	/* there were no equivalent states, remember current one.
-	 * technically the current state is not proven to be safe yet,
-	 * but it will either reach outer most bpf_exit (which means it's safe)
-	 * or it will be rejected. Since there are no loops, we won't be
-	 * seeing this tuple (frame[0].callsite, frame[1].callsite, .. insn_idx)
-	 * again on the way to bpf_exit
-	 */
-	new_sl = kzalloc(sizeof(struct bpf_verifier_state_list), GFP_KERNEL);
-	if (!new_sl)
-		return -ENOMEM;
-
-	/* add new state to the head of linked list */
-	new = &new_sl->state;
-	err = copy_verifier_state(new, cur);
-	if (err) {
-		free_verifier_state(new, false);
-		kfree(new_sl);
-		return err;
-	}
-	new_sl->next = env->explored_states[insn_idx];
-	env->explored_states[insn_idx] = new_sl;
-	/* connect new state to parentage chain */
-	for (i = 0; i < BPF_REG_FP; i++)
-		cur_regs(env)[i].parent = &new->frame[new->curframe]->regs[i];
-	/* clear write marks in current state: the writes we did are not writes
-	 * our child did, so they don't screen off its reads from us.
-	 * (There are no read marks in current state, because reads always mark
-	 * their parent and current state never has children yet.  Only
-	 * explored_states can get read marks.)
-	 */
-	for (i = 0; i < BPF_REG_FP; i++)
-		cur->frame[cur->curframe]->regs[i].live = REG_LIVE_NONE;
-
-	/* all stack frames are accessible from callee, clear them all */
-	for (j = 0; j <= cur->curframe; j++) {
-		struct bpf_func_state *frame = cur->frame[j];
-		struct bpf_func_state *newframe = new->frame[j];
-
-		for (i = 0; i < frame->allocated_stack / BPF_REG_SIZE; i++) {
-			frame->stack[i].spilled_ptr.live = REG_LIVE_NONE;
-			frame->stack[i].spilled_ptr.parent =
-						&newframe->stack[i].spilled_ptr;
-		}
-	}
-	return 0;
+                clean_verifier_state(&sl->state);
+next:
+                sl = sl->next;
+        }
 }
 
+static bool states_maybe_looping(struct bpf_verifier_state *old,
+                                 struct bpf_verifier_state *cur)
+{
+        struct bpf_func_state *fold, *fcur;
+        int i, fr = cur->curframe;
+
+        if (old->curframe != fr)
+                return false;
+
+        fold = old->frame[fr];
+        fcur = cur->frame[fr];
+        for (i = 0; i < MAX_BPF_REG; i++)
+                if (memcmp(&fold->regs[i], &fcur->regs[i],
+                           offsetof(struct bpf_reg_state, parent)))
+                        return false;
+        return true;
+}
+
+static int is_state_visited(struct bpf_verifier_env *env, int insn_idx)
+{
+        struct bpf_verifier_state_list *new_sl;
+        struct bpf_verifier_state_list *sl, **pprev;
+        struct bpf_verifier_state *cur = env->cur_state, *new;
+        int i, j, err, states_cnt = 0;
+        bool add_new_state = false;
+
+        pprev = &env->explored_states[insn_idx];
+        sl = *pprev;
+
+        if (!sl)
+                return 0;
+
+        if (env->jmps_processed - env->prev_jmps_processed >= 2 &&
+            env->insn_processed - env->prev_insn_processed >= 8)
+                add_new_state = true;
+
+        clean_live_states(env, insn_idx, cur);
+
+        while (sl && sl != STATE_LIST_MARK) {
+                states_cnt++;
+
+                if (sl->state.insn_idx != insn_idx)
+                        goto next;
+
+                if (sl->state.branches) {
+                        if (states_maybe_looping(&sl->state, cur) &&
+                            states_equal(env, &sl->state, cur)) {
+                                verbose(env, "infinite loop detected at insn %d\n",
+                                        insn_idx);
+                                return -EINVAL;
+                        }
+
+                        if (env->jmps_processed - env->prev_jmps_processed < 20 &&
+                            env->insn_processed - env->prev_insn_processed < 100)
+                                add_new_state = false;
+                        goto miss;
+                }
+
+                if (states_equal(env, &sl->state, cur)) {
+                        sl->hit_cnt++;
+                        err = propagate_liveness(env, &sl->state, cur);
+                        if (err)
+                                return err;
+                        return 1;
+                }
+
+miss:
+                if (add_new_state)
+                        sl->miss_cnt++;
+
+                if (sl->miss_cnt > sl->hit_cnt * 3 + 3) {
+                        *pprev = sl->next;
+
+                        if (sl->state.frame[0]->regs[0].live & REG_LIVE_DONE) {
+                                u32 br = sl->state.branches;
+
+                                WARN_ONCE(br,
+                                          "BUG live_done but branches_to_explore=%d\n",
+                                          br);
+                                free_verifier_state(&sl->state, false);
+                                kfree(sl);
+                                env->peak_states--;
+                        } else {
+                                sl->next = env->free_list;
+                                env->free_list = sl;
+                        }
+
+                        sl = *pprev;
+                        continue;
+                }
+
+next:
+                pprev = &sl->next;
+                sl = *pprev;
+        }
+
+        if (env->max_states_per_insn < states_cnt)
+                env->max_states_per_insn = states_cnt;
+
+        if (!env->allow_ptr_leaks &&
+            states_cnt > BPF_COMPLEXITY_LIMIT_STATES)
+                return 0;
+
+        if (!add_new_state)
+                return 0;
+
+        new_sl = kzalloc(sizeof(struct bpf_verifier_state_list), GFP_KERNEL);
+        if (!new_sl)
+                return -ENOMEM;
+
+        env->total_states++;
+        env->peak_states++;
+        env->prev_jmps_processed = env->jmps_processed;
+        env->prev_insn_processed = env->insn_processed;
+
+        new = &new_sl->state;
+        err = copy_verifier_state(new, cur);
+        if (err) {
+                free_verifier_state(new, false);
+                kfree(new_sl);
+                return err;
+        }
+
+        new->insn_idx = insn_idx;
+        WARN_ONCE(new->branches != 1,
+                  "BUG is_state_visited:branches_to_explore=%d insn %d\n",
+                  new->branches, insn_idx);
+
+        cur->parent = new;
+        new_sl->next = env->explored_states[insn_idx];
+        env->explored_states[insn_idx] = new_sl;
+
+        for (j = 0; j <= cur->curframe; j++) {
+                for (i = j < cur->curframe ? BPF_REG_6 : 0;
+                     i < BPF_REG_FP; i++)
+                        cur->frame[j]->regs[i].parent =
+                                &new->frame[j]->regs[i];
+        }
+
+        for (i = 0; i < BPF_REG_FP; i++)
+                cur->frame[cur->curframe]->regs[i].live = REG_LIVE_NONE;
+
+        for (j = 0; j <= cur->curframe; j++) {
+                struct bpf_func_state *frame = cur->frame[j];
+                struct bpf_func_state *newframe = new->frame[j];
+
+                for (i = 0; i < frame->allocated_stack / BPF_REG_SIZE; i++) {
+                        frame->stack[i].spilled_ptr.live = REG_LIVE_NONE;
+                        frame->stack[i].spilled_ptr.parent =
+                                &newframe->stack[i].spilled_ptr;
+                }
+        }
+
+        return 0;
+}
 /* Return true if it's OK to have the same insn return a different type. */
 static bool reg_type_mismatch_ok(enum bpf_reg_type type)
 {
@@ -6321,6 +6502,7 @@ static int do_check(struct bpf_verifier_env *env)
 		return -ENOMEM;
 	state->curframe = 0;
 	state->speculative = false;
+	state->branches = 1;
 	state->frame[0] = kzalloc(sizeof(struct bpf_func_state), GFP_KERNEL);
 	if (!state->frame[0]) {
 		kfree(state);
@@ -6353,6 +6535,7 @@ static int do_check(struct bpf_verifier_env *env)
 			return -E2BIG;
 		}
 
+		env->insn_processed++;
 		err = is_state_visited(env, env->insn_idx);
 		if (err < 0)
 			return err;
@@ -6401,8 +6584,8 @@ static int do_check(struct bpf_verifier_env *env)
 		if (bpf_prog_is_dev_bound(env->prog->aux)) {
 			err = bpf_prog_offload_verify_insn(env, env->insn_idx,
 							   env->prev_insn_idx);
-			if (err)
-				return err;
+		if (err)
+			return err;
 		}
 
 		regs = cur_regs(env);
@@ -6410,8 +6593,8 @@ static int do_check(struct bpf_verifier_env *env)
 
 		if (class == BPF_ALU || class == BPF_ALU64) {
 			err = check_alu_op(env, insn);
-			if (err)
-				return err;
+		if (err)
+			return err;
 
 		} else if (class == BPF_LDX) {
 			enum bpf_reg_type *prev_src_type, src_reg_type;
@@ -6424,8 +6607,8 @@ static int do_check(struct bpf_verifier_env *env)
 				return err;
 
 			err = check_reg_arg(env, insn->dst_reg, DST_OP_NO_MARK);
-			if (err)
-				return err;
+		if (err)
+			return err;
 
 			src_reg_type = regs[insn->src_reg].type;
 
@@ -6435,8 +6618,8 @@ static int do_check(struct bpf_verifier_env *env)
 			err = check_mem_access(env, env->insn_idx, insn->src_reg,
 					       insn->off, BPF_SIZE(insn->code),
 					       BPF_READ, insn->dst_reg, false);
-			if (err)
-				return err;
+		if (err)
+			return err;
 
 			prev_src_type = &env->insn_aux_data[env->insn_idx].ptr_type;
 
@@ -6489,8 +6672,8 @@ static int do_check(struct bpf_verifier_env *env)
 			err = check_mem_access(env, env->insn_idx, insn->dst_reg,
 					       insn->off, BPF_SIZE(insn->code),
 					       BPF_WRITE, insn->src_reg, false);
-			if (err)
-				return err;
+		if (err)
+			return err;
 
 			prev_dst_type = &env->insn_aux_data[env->insn_idx].ptr_type;
 
@@ -6522,11 +6705,13 @@ static int do_check(struct bpf_verifier_env *env)
 			err = check_mem_access(env, env->insn_idx, insn->dst_reg,
 					       insn->off, BPF_SIZE(insn->code),
 					       BPF_WRITE, -1, false);
-			if (err)
-				return err;
+		if (err)
+			return err;
 
 		} else if (class == BPF_JMP) {
 			u8 opcode = BPF_OP(insn->code);
+
+			env->jmps_processed++;
 
 			if (opcode == BPF_CALL) {
 				if (BPF_SRC(insn->code) != BPF_K ||
@@ -6610,6 +6795,7 @@ static int do_check(struct bpf_verifier_env *env)
 				if (err)
 					return err;
 process_bpf_exit:
+				update_branch_counts(env, env->cur_state);
 				err = pop_stack(env, &env->prev_insn_idx,
 						&env->insn_idx);
 				if (err < 0) {
@@ -6797,7 +6983,7 @@ static int replace_map_fd_with_map_ptr(struct bpf_verifier_env *env)
 			err = check_map_prog_compatibility(env, map, env->prog);
 			if (err) {
 				fdput(f);
-				return err;
+			return err;
 			}
 
 			aux = &env->insn_aux_data[i];
@@ -7642,25 +7828,33 @@ patch_call_imm:
 
 static void free_states(struct bpf_verifier_env *env)
 {
-	struct bpf_verifier_state_list *sl, *sln;
-	int i;
+        struct bpf_verifier_state_list *sl, *sln;
+        int i;
 
-	if (!env->explored_states)
-		return;
+        sl = env->free_list;
+        while (sl) {
+                sln = sl->next;
+                free_verifier_state(&sl->state, false);
+                kfree(sl);
+                sl = sln;
+        }
+        env->free_list = NULL;
 
-	for (i = 0; i < env->prog->len; i++) {
-		sl = env->explored_states[i];
+        if (!env->explored_states)
+                return;
 
-		if (sl)
-			while (sl != STATE_LIST_MARK) {
-				sln = sl->next;
-				free_verifier_state(&sl->state, false);
-				kfree(sl);
-				sl = sln;
-			}
-	}
+        for (i = 0; i < env->prog->len; i++) {
+                sl = env->explored_states[i];
+                while (sl && sl != STATE_LIST_MARK) {
+                        sln = sl->next;
+                        free_verifier_state(&sl->state, false);
+                        kfree(sl);
+                        sl = sln;
+                }
+        }
 
-	kfree(env->explored_states);
+        kfree(env->explored_states);
+        env->explored_states = NULL;
 }
 
 int bpf_check(struct bpf_prog **prog, union bpf_attr *attr,

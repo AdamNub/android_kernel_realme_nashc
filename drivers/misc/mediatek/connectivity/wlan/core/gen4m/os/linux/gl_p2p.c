@@ -413,7 +413,8 @@ static const struct ieee80211_iface_limit mtk_p2p_sta_go_limits[] = {
 
 	{
 		.max = 1,
-		.types = BIT(NL80211_IFTYPE_P2P_GO)
+		.types = BIT(NL80211_IFTYPE_AP)
+				| BIT(NL80211_IFTYPE_P2P_GO)
 				| BIT(NL80211_IFTYPE_P2P_CLIENT),
 	},
 };
