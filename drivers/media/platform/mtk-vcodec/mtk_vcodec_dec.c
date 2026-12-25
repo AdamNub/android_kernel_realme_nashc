@@ -1333,6 +1333,7 @@ static int vidioc_try_fmt(struct v4l2_format *f, struct mtk_video_fmt *fmt)
 		pix_fmt_mp->plane_fmt[0].bytesperline = 0;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		int tmp_w, tmp_h;
+		unsigned int aligned_w, aligned_h;
 
 		pix_fmt_mp->height = clamp(pix_fmt_mp->height,
 			MTK_VDEC_MIN_H,
@@ -1349,12 +1350,16 @@ static int vidioc_try_fmt(struct v4l2_format *f, struct mtk_video_fmt *fmt)
 		 */
 		tmp_w = pix_fmt_mp->width;
 		tmp_h = pix_fmt_mp->height;
-		v4l_bound_align_image(&pix_fmt_mp->width,
+		aligned_w = pix_fmt_mp->width;
+		aligned_h = pix_fmt_mp->height;
+		v4l_bound_align_image(&aligned_w,
 							  MTK_VDEC_MIN_W,
 							  MTK_VDEC_MAX_W, 6,
-							  &pix_fmt_mp->height,
+							  &aligned_h,
 							  MTK_VDEC_MIN_H,
 							  MTK_VDEC_MAX_H, 6, 9);
+		pix_fmt_mp->width = aligned_w;
+		pix_fmt_mp->height = aligned_h;
 
 		if (pix_fmt_mp->width < tmp_w &&
 			(pix_fmt_mp->width + 64) <= MTK_VDEC_MAX_W)
